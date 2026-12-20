@@ -13,17 +13,21 @@ import cfgrib
 from datetime import datetime, timezone
 import warnings
 
+from forecast_manifest import build_asset_manifest
+from forecast_publisher import publish_forecast_assets
+from forecast_checkpoint import (
+    GUST_STATE_POLICY,
+    required_step_output_filenames,
+    restore_checkpointed_rh_series,
+    validate_completed_step_outputs,
+    validate_gust_checkpoint_state,
+)
+
 warnings.simplefilter(action='ignore', category=FutureWarning)
 
-#### Local Development Environment
-OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "../Doofah_fe/public")
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-#### Production Environment
-OUT_DIR = 'temp_dist'
-FINAL_DIR = 'public'
-# FINAL_DIR = '../Doofah_fe/public'
-# os.makedirs(FINAL_DIR, exist_ok=True)  # ใช้ตัวแปรเดียวกันกับ OUTPUT_DIR เพื่อให้สอดคล้องกับการตั้งค่าใน Dockerfile
+#### Runtime directories (defaults preserve existing production paths)
+OUT_DIR = os.environ.get("OUT_DIR", "temp_dist")
+FINAL_DIR = os.environ.get("FINAL_DIR", "public")
 
 os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(FINAL_DIR, exist_ok=True)
@@ -32,8 +36,33 @@ STATE_FILE = f"{OUT_DIR}/_pipeline_state.pkl"
 RUN_MARKER_FILE = f"{OUT_DIR}/_current_run.txt"
 
 def save_pipeline_state(state_dict):
-    with open(STATE_FILE, "wb") as f:
-        pickle.dump(state_dict, f)
+    """Atomically replace the checkpoint only after the new pickle is complete."""
+    temporary_path = f"{STATE_FILE}.tmp-{os.getpid()}"
+
+    try:
+        with open(temporary_path, "wb") as f:
+            pickle.dump(state_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(temporary_path, STATE_FILE)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+def atomic_publish_file(source_path, destination_path):
+    """Atomically publish a copy while preserving checkpoint source files."""
+    destination_dir = os.path.dirname(destination_path) or "."
+    os.makedirs(destination_dir, exist_ok=True)
+    temporary_path = f"{destination_path}.tmp-{os.getpid()}"
+
+    try:
+        shutil.copy2(source_path, temporary_path)
+        os.replace(temporary_path, destination_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
 
 def load_pipeline_state():
     if os.path.exists(STATE_FILE):
@@ -118,6 +147,16 @@ def export_wind_extras(u, v, param_name, step):
     wdir_rounded = np.round(wdir, 0)
     with open(f'{OUT_DIR}/{param_name}_dir_{step}_grid.json', 'w') as f:
         json.dump(np.where(np.isnan(wdir_rounded), None, wdir_rounded).tolist(), f, separators=(',', ':'))
+
+def list_step_output_filenames(step):
+    suffixes = (f"_{step}.geojson", f"_{step}_grid.json")
+    return sorted(
+        filename
+        for filename in os.listdir(OUT_DIR)
+        if os.path.isfile(os.path.join(OUT_DIR, filename))
+        and filename.endswith(suffixes)
+    )
+
 
 # --- สมการทางอุตุนิยมวิทยา ---
 def calc_heat_index_xr(t2m_c, d2m_c):
@@ -246,8 +285,8 @@ else:
 ds_z.close()
 os.remove("forecast_z_0.grib")
 
-# --- กำหนดช่วงพยากรณ์ตามรอบเวลา (00Z/12Z = 144 ชม., 06Z/18Z = 90 ชม.) ---
-max_step = 144 if pinned_time in (0, 12) else 90
+# --- IFS Open Data: all four cycles use a 144-hour forecast horizon ---
+max_step = 144
 forecast_steps = list(range(3, max_step + 1, 3))
 
 # --- Pre-flight Quality Gate: ตรวจสอบว่าไฟล์สเต็ปสุดท้ายของรอบนี้พร้อมหรือยัง ---
@@ -266,8 +305,13 @@ if os.path.exists(check_file):
     os.remove(check_file)
 
 if not is_ready:
-    print(f"⏳ ข้อมูลรอบ {pinned_date} {pinned_time:02d}z ยังอัปเดตไม่ครบถึง Step {max_step} ระบบขอข้ามรอบนี้เพื่อรักษาข้อมูลชุดเดิม")
-    sys.exit(0)
+    print(
+        f"❌ [Pre-flight Failed] ไม่สามารถยืนยันความพร้อมของรอบ "
+        f"{pinned_date} {pinned_time:02d}z ถึง Step {max_step} "
+        "จากทุกแหล่งข้อมูลที่กำหนด "
+        "คงข้อมูล Production ชุดเดิมและหยุด Workflow เพื่อป้องกันการ Deploy ข้อมูลเก่า"
+    )
+    sys.exit(1)
 print(f"✅ ข้อมูลรอบ {pinned_date} {pinned_time:02d}z พร้อมครบถ้วน เริ่มการประมวลผล...")
 
 # --- โหลดตัวคูณ CHIRPS ---
@@ -294,10 +338,23 @@ if os.path.exists(RUN_MARKER_FILE):
         with open(RUN_MARKER_FILE, "w") as f:
             f.write(current_run_id)
 else:
+    orphaned_entries = os.listdir(OUT_DIR)
+    if orphaned_entries:
+        preview = sorted(orphaned_entries)[:10]
+        raise RuntimeError(
+            "Cannot safely start forecast: RUN_MARKER_FILE is missing but "
+            f"OUT_DIR is not empty. Existing entries: {preview}. "
+            "Preserve the directory and inspect it before retrying."
+        )
+
     with open(RUN_MARKER_FILE, "w") as f:
         f.write(current_run_id)
 
 saved_state = load_pipeline_state()
+
+if saved_state:
+    validate_gust_checkpoint_state(saved_state, forecast_steps, current_run_id)
+
 if saved_state:
     print(f"📦 กู้คืน State เดิมสำเร็จ: สเต็ปล่าสุดที่ทำเสร็จคือ Step {saved_state['last_step']}")
     previous_raw_tp = saved_state['previous_raw_tp']
@@ -325,6 +382,15 @@ metadata_path = f'{OUT_DIR}/metadata.json'
 if os.path.exists(metadata_path):
     with open(metadata_path, 'r') as f:
         metadata = json.load(f)
+
+    if not isinstance(metadata, dict):
+        raise RuntimeError("Cannot resume: forecast metadata is not a JSON object.")
+
+    if metadata.get("cycle") != current_run_id:
+        raise RuntimeError(
+            "Cannot safely resume: metadata cycle does not match current forecast run. "
+            "Preserve OUT_DIR and inspect the checkpoint and metadata."
+        )
 else:
     metadata = {
         "platform": "DooFah",
@@ -339,56 +405,121 @@ else:
         "skipped": []
     }
 
+# Keep the horizon consistent for both fresh runs and resumed metadata.
+metadata["max_step"] = max_step
+
 sfc_params_batches = [
     ['tp', '2t', 'msl', '10u', '10v', '2d'],
-    ['tcc', 'mucape', 'tcwv', '10fg', '100u', '100v'], 
+    ['tcc', 'mucape', 'tcwv', '100u', '100v'],
     ['ttr', 'ssrd', 'ssr', 'str', 'sp']
 ]
 pl_params = ['u', 'v', 'vo', 'q']
 REQUIRED_SFC_VARS = ['tp', 't2m', 'd2m', 'msl', 'u10', 'v10', 'tcc', 'mucape', 'tcwv']
 
-timeseries_store = saved_state.get('timeseries_store', {
-    'steps': [],
-    'tp3h': [],
-    '2t': [],
-    'msl': [],
-    'ws': [],
-    '10fg': []
-}) if saved_state else {
-    'steps': [],
-    'tp3h': [],
-    '2t': [],
-    'msl': [],
-    'ws': [],
-    '10fg': []
-}
+REQUIRED_PL_VARS = ("u", "v", "vo", "q")
+
+
+def validate_required_variables(available_variables, required_variables, context):
+    missing = sorted(set(required_variables) - set(available_variables))
+    if missing:
+        raise RuntimeError(
+            f"[Quality Gate Failed] Missing required variables in {context}: {missing}"
+        )
+
+
+if saved_state:
+    timeseries_store = saved_state['timeseries_store']
+    completed_step_outputs = saved_state['completed_step_outputs']
+else:
+    timeseries_store = {
+        'steps': [],
+        'tp3h': [],
+        '2t': [],
+        'msl': [],
+        'ws': [],
+        '10fg': [],
+        'rh': [],
+        '10fg_temporal_windows': [],
+    }
+    completed_step_outputs = {}
+
+# Migrate a legacy checkpoint only from RH grids whose lead outputs are
+# recorded in the same-run checkpoint manifest. Never read public/ here.
+rh_checkpoint_restored = restore_checkpointed_rh_series(
+    timeseries_store,
+    completed_step_outputs,
+    OUT_DIR,
+    expected_shape=(len(new_lat), len(new_lon)),
+)
+if rh_checkpoint_restored:
+    print("[Checkpoint] Restored legacy RH point series from verified same-run RH grids.")
 
 # --- ประมวลผลลูปหลัก ---
 for step in forecast_steps:
+    # ECMWF Gust source changes at lead 93h.
+    gust_request_param = "10fg" if step <= 90 else "10fg3"
+    gust_cfgrib_variable = "fg10" if step <= 90 else "fg10_3"
+
     step_start_time = time.time()
     current_time_str = datetime.now().strftime('%H:%M:%S')
     print(f"\n[{current_time_str}] ⏳ กำลังประมวลผล Step: {step}/{max_step} (Run: {pinned_date} {pinned_time:02d}z)...")
     
-    # เช็กการ Resume: ต้องบันทึกเสร็จใน State และมีไฟล์ storm_{step}.geojson และ tp3h_{step}.geojson
-    if (
-        saved_state
-        and step <= saved_state.get('last_step', 0)
-        and os.path.exists(f'{OUT_DIR}/storm_{step}.geojson')
-        and os.path.exists(f'{OUT_DIR}/tp3h_{step}.geojson')
-    ):
-        print(f"  > ข้ามการประมวลผล (พบผลลัพธ์ของ Step {step} ใน State เดิมแล้ว)")
+    # Completed steps are skipped only when their checkpointed outputs are intact.
+    if saved_state and step <= saved_state["last_step"]:
+        validate_completed_step_outputs(
+            step,
+            completed_step_outputs,
+            OUT_DIR,
+            expected_shape=(len(new_lat), len(new_lon)),
+        )
+        print(f"  > ข้าม Step {step} (Checkpoint และ Output manifest ครบถ้วน)")
         continue
-    
+
+    # Remove files from an interrupted step that has no completed checkpoint.
+    for stale_filename in list_step_output_filenames(step):
+        os.remove(os.path.join(OUT_DIR, stale_filename))
+
     # --- โหลดข้อมูล ---
     t0 = time.time()
     datasets_sfc = []
     sfc_filenames = []
     
-    for i, batch in enumerate(sfc_params_batches):
+    for i, base_batch in enumerate(sfc_params_batches):
+        batch = list(base_batch)
+
+        if i == 1:
+            batch.insert(3, gust_request_param)
+
         sfc_filename = f"sfc_{step}_part{i}.grib"
         sfc_filenames.append(sfc_filename)
-        retrieve_with_fallback(date=pinned_date, time=pinned_time, step=step, type="fc", param=batch, target=sfc_filename)
-        ds_batch = cfgrib.open_datasets(sfc_filename, backend_kwargs={'indexpath': ''})
+
+        request_kwargs = {
+            "date": pinned_date,
+            "time": pinned_time,
+            "step": step,
+            "type": "fc",
+            "param": batch,
+            "target": sfc_filename
+        }
+
+        # Gust is optional. If the combined request fails, retry without Gust.
+        retrieved = retrieve_with_fallback(
+            allow_exit=(i != 1),
+            **request_kwargs
+        )
+
+        if i == 1 and not retrieved:
+            print(
+                f"  [!] Gust {gust_request_param} unavailable at Step {step}; "
+                "retrying remaining surface parameters."
+            )
+            request_kwargs["param"] = list(base_batch)
+            retrieve_with_fallback(**request_kwargs)
+
+        ds_batch = cfgrib.open_datasets(
+            sfc_filename,
+            backend_kwargs={'indexpath': ''}
+        )
         datasets_sfc.extend(ds_batch)
     
     sfc_vars = {}
@@ -399,6 +530,16 @@ for step in forecast_steps:
             valid_time_np = ds.valid_time.values
         ds_smooth = ds.sel(latitude=slice(21.0, 5.0), longitude=slice(97.0, 106.0)).interp(longitude=new_lon, latitude=new_lat, method="cubic")
         for var_name in ds_smooth.data_vars:
+            if var_name in ("fg10", "fg10_3"):
+                if var_name == gust_cfgrib_variable:
+                    sfc_vars["10fg"] = ds_smooth[var_name]
+                else:
+                    print(
+                        f"  [!] Unexpected Gust variable {var_name} "
+                        f"at Step {step}; expected {gust_cfgrib_variable}"
+                    )
+                continue
+
             sfc_vars[var_name] = ds_smooth[var_name]
             
     # Quality Gate: ตรวจสอบว่าตัวแปรผิวดินหลักมาครบหรือไม่
@@ -409,6 +550,13 @@ for step in forecast_steps:
     pl_filename = f"pl850_{step}.grib"
     retrieve_with_fallback(date=pinned_date, time=pinned_time, step=step, type="fc", param=pl_params, levelist=850, target=pl_filename)
     ds_pl = xr.open_dataset(pl_filename, engine="cfgrib", backend_kwargs={'indexpath': ''})
+
+    validate_required_variables(
+        ds_pl.data_vars,
+        REQUIRED_PL_VARS,
+        f"850 hPa pressure-level data at Step {step}",
+    )
+
     
     # เก็บกริดต้นฉบับ (0.25°) บริเวณประเทศไทยพร้อมขอบ 1 องศา สำหรับคำนวณอนุพันธ์เชิงพื้นที่ (MFC)
     ds_pl_native_sub = ds_pl.sel(latitude=slice(22.0, 4.0), longitude=slice(96.0, 107.0))
@@ -496,8 +644,16 @@ for step in forecast_steps:
     if '10fg' in sfc_vars:
         export_geojson(sfc_vars['10fg'], '10fg', step, [10.8, 13.9, 17.2, 20.8, 25.7], ['#27ae60', '#f1c40f', '#f39c12', '#e74c3c', '#8e44ad'], precision=1)
     else:
-        if "10fg" not in metadata.get("skipped", []):
-            metadata.setdefault("skipped", []).append("10fg")
+        for stale_filename in (
+            f"10fg_{step}.geojson",
+            f"10fg_{step}_grid.json",
+        ):
+            stale_path = os.path.join(OUT_DIR, stale_filename)
+            if os.path.isfile(stale_path):
+                os.remove(stale_path)
+
+        print(f"  [!] Gust unavailable at Step {step}; scalar Gust output skipped.")
+
     print(f"  > 3. หมวดลม (ws, ws100, 10fg) เสร็จสิ้น (ใช้เวลา: {time.time() - t0:.2f} วิ)")
 
     # --- 4. อุณหภูมิเทียบเท่าการแผ่รังสีคลื่นยาว (ttr proxy) ---
@@ -583,18 +739,60 @@ for step in forecast_steps:
     with open(metadata_path, 'w') as f:
         json.dump(metadata, f)
 
-    if step not in timeseries_store['steps']:
+    if '10fg' in sfc_vars:
+        fg_val = sfc_vars['10fg'].values * 3.6
+        gust_temporal_window = {
+            "start_lead_hours": step - 1 if step <= 90 else step - 3,
+            "end_lead_hours": step,
+        }
+    else:
+        fg_val = np.full(ws_10m.shape, np.nan, dtype=np.float64)
+        gust_temporal_window = None
+
+    step_series_values = {
+        'tp3h': np.round(tp3h_adj.values, 1),
+        '2t': np.round(t_adj.values, 1),
+        'msl': np.round(current_msl.values, 1),
+        'ws': np.round((ws_10m.values * 3.6), 1),
+        '10fg': np.round(fg_val, 1),
+        # Match the existing RH Scalar Grid precision (integer percent).
+        'rh': np.round(rh.values, 0),
+    }
+
+    if step in timeseries_store['steps']:
+        series_index = timeseries_store['steps'].index(step)
+        for key, values in step_series_values.items():
+            timeseries_store[key][series_index] = values
+        timeseries_store['10fg_temporal_windows'][series_index] = gust_temporal_window
+    else:
         timeseries_store['steps'].append(step)
-        timeseries_store['tp3h'].append(np.round(tp3h_adj.values, 1))
-        timeseries_store['2t'].append(np.round(t_adj.values, 1))
-        timeseries_store['msl'].append(np.round(current_msl.values, 1))
-        timeseries_store['ws'].append(np.round((ws_10m.values * 3.6), 1)) # เก็บเป็น กม./ชม.
-        fg_val = sfc_vars['10fg'].values * 3.6 if '10fg' in sfc_vars else ws_10m.values * 3.6
-        timeseries_store['10fg'].append(np.round(fg_val, 1))
+        for key, values in step_series_values.items():
+            timeseries_store[key].append(values)
+        timeseries_store['10fg_temporal_windows'].append(gust_temporal_window)
         
+    step_output_files = list_step_output_filenames(step)
+    missing_required_outputs = sorted(
+        set(required_step_output_filenames(step)) - set(step_output_files)
+    )
+    if missing_required_outputs:
+        raise RuntimeError(
+            f"Cannot checkpoint lead {step}: required outputs were not generated: "
+            f"{missing_required_outputs}"
+        )
+    completed_step_outputs[str(step)] = step_output_files
+    validate_completed_step_outputs(
+        step,
+        completed_step_outputs,
+        OUT_DIR,
+        expected_shape=(len(new_lat), len(new_lon)),
+    )
+
     # บันทึก Checkpoint State ประจำสเต็ป
     save_pipeline_state({
+        'gust_state_policy': GUST_STATE_POLICY,
+        'run_id': current_run_id,
         'last_step': step,
+        'completed_step_outputs': completed_step_outputs,
         'previous_raw_tp': previous_raw_tp,
         'previous_tp_adj': previous_tp_adj,
         'previous_ttr': previous_ttr,
@@ -608,60 +806,181 @@ for step in forecast_steps:
         
     print(f"✅ รวมเวลาประมวลผล Step {step}: {time.time() - step_start_time:.2f} วินาที\n" + "-"*50)
 
-# --- ย้ายไฟล์เข้าโฟลเดอร์สำหรับ Deploy แบบปลอดภัย (Atomic-like Swap) ---
-new_files = [
-    f for f in os.listdir(OUT_DIR)
-    if not f.startswith('_') and f != 'metadata.json'
+# --- สรุปสถานะ Gust ระดับ Forecast Run หลังประมวลผลครบทุก Lead ---
+gust_windows = timeseries_store.get("10fg_temporal_windows")
+series_steps = timeseries_store.get("steps")
+
+if (
+    not isinstance(gust_windows, list)
+    or not isinstance(series_steps, list)
+    or len(gust_windows) != len(series_steps)
+):
+    raise RuntimeError("Cannot finalize Gust metadata: temporal windows are missing or misaligned.")
+
+# Build per-lead Gust windows from the complete, checkpoint-restored series.
+forecast_times = metadata.get("forecasts")
+if not isinstance(forecast_times, dict):
+    raise RuntimeError("Cannot finalize Gust metadata: forecasts must be a dictionary.")
+
+if len(set(series_steps)) != len(series_steps):
+    raise RuntimeError("Cannot finalize Gust metadata: duplicate forecast leads.")
+
+forecast_lead_keys = set(forecast_times)
+series_lead_keys = {str(int(lead)) for lead in series_steps}
+
+if forecast_lead_keys != series_lead_keys:
+    raise RuntimeError(
+        "Cannot finalize Gust metadata: forecast leads and time-series leads do not match exactly."
+    )
+
+gust_windows_by_lead = {}
+for lead, window in zip(series_steps, gust_windows):
+    if isinstance(lead, bool) or not isinstance(lead, (int, np.integer)):
+        raise RuntimeError(f"Cannot finalize Gust metadata: invalid forecast lead {lead!r}.")
+
+    lead_key = str(int(lead))
+    if lead_key not in forecast_times:
+        raise RuntimeError(
+            f"Cannot finalize Gust metadata: lead {lead_key} is missing from forecasts."
+        )
+
+    if window is not None:
+        if not isinstance(window, dict):
+            raise RuntimeError(f"Cannot finalize Gust metadata: invalid window at lead {lead_key}.")
+
+        start = window.get("start_lead_hours")
+        end = window.get("end_lead_hours")
+
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int)
+            or start < 0
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+            or end != int(lead)
+            or end <= start
+        ):
+            raise RuntimeError(
+                f"Cannot finalize Gust metadata: invalid temporal window at lead {lead_key}."
+            )
+
+    gust_windows_by_lead[lead_key] = window
+
+parameter_windows = metadata.setdefault("parameter_temporal_windows", {})
+if not isinstance(parameter_windows, dict):
+    raise RuntimeError(
+        "Cannot finalize Gust metadata: parameter_temporal_windows must be a dictionary."
+    )
+
+parameter_windows["10fg"] = gust_windows_by_lead
+
+skipped_parameters = metadata.setdefault("skipped", [])
+if not isinstance(skipped_parameters, list):
+    raise RuntimeError("Cannot finalize Gust metadata: metadata['skipped'] must be a list.")
+
+metadata["skipped"] = [
+    parameter for parameter in skipped_parameters
+    if parameter != "10fg"
 ]
+
+if not any(window is not None for window in gust_windows):
+    metadata["skipped"].append("10fg")
+
+with open(metadata_path, "w", encoding="utf-8") as f:
+    json.dump(metadata, f)
 
 # --- สร้างไฟล์ Time-Series แบบแบ่งบล็อก 20x20 (สำหรับหน้าดูรายละเอียดพื้นที่ 6 วัน) ---
 print("📊 กำลังสร้างไฟล์ Time-series สำหรับกราฟและสรุป 6 วัน...")
 TILE_SIZE = 20
 n_lat, n_lon = len(new_lat), len(new_lon)
-ts_arrays = {k: np.stack(timeseries_store[k], axis=-1) for k in ['tp3h', '2t', 'msl', 'ws', '10fg']}
+ts_arrays = {k: np.stack(timeseries_store[k], axis=-1) for k in ['tp3h', '2t', 'msl', 'ws', '10fg', 'rh']}
+TS_OUT_DIR = os.path.join(OUT_DIR, 'tiles')
+TS_FINAL_DIR = os.path.join(FINAL_DIR, 'tiles')
+os.makedirs(TS_OUT_DIR, exist_ok=True)
+os.makedirs(TS_FINAL_DIR, exist_ok=True)
 
+def to_json_safe_cube(array):
+    """Convert a [row][column][time] cube to standards-compliant JSON values."""
+    values = np.asarray(array, dtype=float)
+    return [
+        [
+            [float(value) if np.isfinite(value) else None for value in cell]
+            for cell in row
+        ]
+        for row in values
+    ]
+
+tile_filenames = []
 for r_idx in range(0, n_lat, TILE_SIZE):
     for c_idx in range(0, n_lon, TILE_SIZE):
         tile_r = r_idx // TILE_SIZE
         tile_c = c_idx // TILE_SIZE
+        slices = {
+            key: ts_arrays[key][r_idx:r_idx+TILE_SIZE, c_idx:c_idx+TILE_SIZE, :]
+            for key in ['tp3h', '2t', 'msl', 'ws', '10fg', 'rh']
+        }
+        tile_rows = slices['tp3h'].shape[0]
+        tile_columns = slices['tp3h'].shape[1]
         tile_payload = {
             "steps": timeseries_store['steps'],
-            "tp3h": ts_arrays['tp3h'][r_idx:r_idx+TILE_SIZE, c_idx:c_idx+TILE_SIZE, :].tolist(),
-            "2t": ts_arrays['2t'][r_idx:r_idx+TILE_SIZE, c_idx:c_idx+TILE_SIZE, :].tolist(),
-            "msl": ts_arrays['msl'][r_idx:r_idx+TILE_SIZE, c_idx:c_idx+TILE_SIZE, :].tolist(),
-            "ws": ts_arrays['ws'][r_idx:r_idx+TILE_SIZE, c_idx:c_idx+TILE_SIZE, :].tolist(),
-            "10fg": ts_arrays['10fg'][r_idx:r_idx+TILE_SIZE, c_idx:c_idx+TILE_SIZE, :].tolist(),
+            "tile": {
+                "tile_size": TILE_SIZE, "tile_row": tile_r, "tile_column": tile_c,
+                "row_start": r_idx, "column_start": c_idx,
+                "rows": tile_rows, "columns": tile_columns
+            },
+            "series_units": {"tp3h": "mm", "2t": "°C", "msl": "hPa", "ws": "km/h", "10fg": "km/h", "rh": "%"},
+            "series_temporal_windows": {
+                "10fg": timeseries_store["10fg_temporal_windows"],
+            },
+            "tp3h": to_json_safe_cube(slices['tp3h']),
+            "2t": to_json_safe_cube(slices['2t']),
+            "msl": to_json_safe_cube(slices['msl']),
+            "ws": to_json_safe_cube(slices['ws']),
+            "10fg": to_json_safe_cube(slices['10fg']),
+            "rh": to_json_safe_cube(slices['rh']),
         }
-        with open(f"{OUT_DIR}/ts_{tile_r}_{tile_c}_grid.json", "w") as f:
-            json.dump(tile_payload, f, separators=(',', ':'))
+        filename = f"ts_{tile_r}_{tile_c}_grid.json"
+        with open(os.path.join(TS_OUT_DIR, filename), "w", encoding="utf-8") as f:
+            json.dump(tile_payload, f, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+        tile_filenames.append(filename)
 
-# 1. ย้ายไฟล์ GeoJSON และ Grid ทั้งหมดไปทับใน public/ ก่อน
-for filename in new_files:
-    src_path = os.path.join(OUT_DIR, filename)
-    dst_path = os.path.join(FINAL_DIR, filename)
-    
-    # ตรวจสอบว่ามีไฟล์อยู่จริงไหมก่อนย้าย เพื่อป้องกัน FileNotFoundError ในรอบ 90 ชม. (เช่น 06z หรือ 18z)
-    if os.path.exists(src_path):
-        shutil.move(src_path, dst_path)
-    else:
-        print(f"⚠️ ข้าม: ไม่พบไฟล์ {filename} (อาจเกินช่วงสเต็ปสูงสุดของรอบนี้)")
+# Build the public asset manifest only after all root assets and tiles are generated.
+stored_point_series_parameters = ["tp3h", "2t", "msl", "ws", "10fg", "rh"]
 
-# 2. ลบไฟล์ข้อมูลพยากรณ์ของรอบเก่าที่ไม่ได้อยู่ในรอบนี้ (เช่น กรณีสลับจาก 144 ชม. มาเป็น 90 ชม.)
-valid_Dynamic_files = set(new_files) | {'metadata.json', '_headers'}
-for existing_file in os.listdir(FINAL_DIR):
-    if (existing_file.endswith('.geojson') or existing_file.endswith('_grid.json')) and existing_file not in valid_Dynamic_files:
-        try:
-            os.remove(os.path.join(FINAL_DIR, existing_file))
-        except OSError:
-            pass
+available_point_series_parameters = [
+    parameter
+    for parameter in stored_point_series_parameters
+    if any(
+        np.isfinite(np.asarray(values, dtype=np.float64)).any()
+        for values in timeseries_store[parameter]
+    )
+]
 
-# 3. ย้าย metadata.json เป็นลำดับสุดท้าย เพื่อไม่ให้หน้าเว็บอ่านเจอสเต็ปที่ยังย้ายไฟล์ไม่เสร็จ
-if os.path.exists(metadata_path):
-    shutil.move(metadata_path, os.path.join(FINAL_DIR, 'metadata.json'))
+metadata["asset_manifest"] = build_asset_manifest(
+    completed_step_outputs=completed_step_outputs,
+    expected_leads=forecast_steps,
+    tile_filenames=tile_filenames,
+    series_steps=timeseries_store["steps"],
+    tile_size=TILE_SIZE,
+    grid_width=n_lon,
+    grid_height=n_lat,
+    stored_parameter_ids=stored_point_series_parameters,
+    available_parameter_ids=available_point_series_parameters,
+)
 
-# 4. สร้างไฟล์ _headers สำหรับเปิด CORS บน Cloudflare Pages
-with open(os.path.join(FINAL_DIR, '_headers'), 'w') as f:
-    f.write("/*\n  Access-Control-Allow-Origin: *\n")
+# Rewrite source metadata with the completed manifest before publishing it.
+with open(metadata_path, "w", encoding="utf-8") as f:
+    json.dump(metadata, f, separators=(",", ":"), ensure_ascii=False)
 
+# Publish validated forecast assets. The source directory is removed only
+# after all publication checks complete successfully.
+publish_report = publish_forecast_assets(
+    out_dir=OUT_DIR,
+    final_dir=FINAL_DIR,
+    tile_filenames=tile_filenames,
+)
 shutil.rmtree(OUT_DIR)
-print(f"✅ ประมวลผลและย้ายไฟล์ไปยัง {FINAL_DIR}/ เสร็จสมบูรณ์!")
+print(
+    f"✅ Published {publish_report['root_asset_count']} root assets and "
+    f"{publish_report['tile_count']} point-series tiles to {FINAL_DIR}/ successfully!"
+)
