@@ -18,3 +18,8 @@ public_nowcast/
 # ระบบปฏิบัติการ macOS & IDE
 .DS_Store
 .vscode/
+
+# Local QA and generated artifacts
+reports/
+staging_rh_qa_20261205/
+dist_nowcast/

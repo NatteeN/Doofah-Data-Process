@@ -9,6 +9,10 @@ on:
   # schedule:
   #  - cron: '30 2,8,14,20 * * *'
 
+concurrency:
+  group: doofah-forecast-production
+  cancel-in-progress: false
+
 permissions:
   contents: read
   deployments: write
@@ -45,7 +49,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f public/metadata.json || { echo 'Missing public/metadata.json; check update_data.py output directory.'; exit 1; }
+          test -s public/metadata.json || { echo 'Missing or empty public/metadata.json; check update_data.py output directory.'; exit 1; }
+          python - <<'PY'
+          from forecast_publisher import validate_published_assets
+          report = validate_published_assets('public')
+          print('Forecast publication validation: PASS')
+          print(f"Leads: {report['lead_count']} | Root assets: {report['root_asset_count']} | Tiles: {report['tile_count']}")
+          print(f"Point-series stored: {report['stored_parameters']}")
+          print(f"Point-series available: {report['available_parameters']}")
+          PY
           cat > public/_headers <<'HEADERS'
           /*
             Access-Control-Allow-Origin: *
