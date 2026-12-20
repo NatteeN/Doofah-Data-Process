@@ -4,6 +4,7 @@ import os
 import struct
 import sys
 import time
+import uuid
 import gzip
 from datetime import datetime, timedelta, timezone
 
@@ -17,6 +18,7 @@ import requests
 from scipy.ndimage import gaussian_filter, map_coordinates
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from urllib.parse import quote
 
 try:
     import cv2
@@ -1279,7 +1281,161 @@ geojson_bundle = {}
 grid_bundle = {}
 
 
-def upload_to_cloudflare_kv(metadata_dict, frames_payload):
+NOWCAST_CANONICAL_LAYER_IDS = (
+    "sat_b13",
+    "cloud_cover",
+    "cloud_motion",
+    "cloud_top_cooling",
+    "convective_risk",
+)
+
+
+def build_nowcast_asset_manifest(obs_id, lead_minutes, publication_id):
+    """Build the N.2 manifest from the Producer's actual output contract."""
+    try:
+        observed_at = datetime.strptime(
+            obs_id, "%Y-%m-%d %H:%M UTC"
+        ).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"Invalid Nowcast observation timestamp for asset_manifest: {obs_id!r}"
+        ) from exc
+
+    if (
+        not isinstance(publication_id, str)
+        or len(publication_id) != 32
+        or any(char not in "0123456789abcdef" for char in publication_id)
+    ):
+        raise RuntimeError("Nowcast publication_id must be 32 lowercase hexadecimal characters")
+
+    leads = list(lead_minutes)
+    if not leads or leads[0] != 0:
+        raise RuntimeError("Nowcast asset_manifest must include lead 0")
+    if any(type(lead) is not int or lead < 0 for lead in leads):
+        raise RuntimeError("Nowcast asset_manifest leads must be non-negative integers")
+    if leads != sorted(set(leads)):
+        raise RuntimeError("Nowcast asset_manifest leads must be unique and ascending")
+
+    layers = {
+        layer_id: {
+            "scalar_grid": f"nowcast/{layer_id}_grid_{publication_id}.json",
+            "geojson": f"nowcast/{layer_id}_{publication_id}.geojson",
+        }
+        for layer_id in NOWCAST_CANONICAL_LAYER_IDS
+    }
+
+    return {
+        "schema_version": "1.0.0",
+        "observed_at_utc": observed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "grid": {
+            "west": 97.0,
+            "south": 5.05,
+            "east": 105.95,
+            "north": 21.0,
+            "width": 180,
+            "height": 320,
+            "spacing_degrees": 0.05,
+            "row_order": "north_to_south",
+            "column_order": "west_to_east",
+            "coordinate_reference": "cell_centers",
+            "crs": "EPSG:4326",
+            "missing_value": None,
+        },
+        "layers": layers,
+        "cloud_motion_directions": {
+            "meteorological_from_grid": f"nowcast/cloud_motion_dir_grid_{publication_id}.json",
+            "bearing_to_grid": f"nowcast/cloud_motion_to_dir_grid_{publication_id}.json",
+        },
+        "convective_risk_frames": [
+            {
+                "lead_minutes": lead,
+                "path": f"nowcast/nowcast_frame_{lead}_{publication_id}.json",
+            }
+            for lead in leads
+        ],
+    }
+
+
+def validate_nowcast_asset_manifest(
+    manifest, geojson_assets, grid_assets, frames_payload, publication_id
+):
+    """Fail before any KV writes if a manifest reference has no real asset."""
+    if manifest.get("schema_version") != "1.0.0":
+        raise RuntimeError("Unsupported generated Nowcast asset_manifest version")
+
+    compact_frames = frames_payload.get("frames")
+    if not isinstance(compact_frames, dict) or not compact_frames:
+        raise RuntimeError("Nowcast frame payload is empty or invalid")
+
+    manifest_leads = [item["lead_minutes"] for item in manifest["convective_risk_frames"]]
+    try:
+        payload_leads = [int(key) for key in compact_frames.keys()]
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Nowcast frame payload contains an invalid lead key") from exc
+    if manifest_leads != payload_leads:
+        raise RuntimeError(
+            "Nowcast asset_manifest frame leads do not match generated frame payload: "
+            f"manifest={manifest_leads}, payload={payload_leads}"
+        )
+
+    if (
+        not isinstance(publication_id, str)
+        or len(publication_id) != 32
+        or any(char not in "0123456789abcdef" for char in publication_id)
+    ):
+        raise RuntimeError("Nowcast publication_id must be 32 lowercase hexadecimal characters")
+
+    expected_layers = set(NOWCAST_CANONICAL_LAYER_IDS)
+    if set(manifest.get("layers", {})) != expected_layers:
+        raise RuntimeError("Nowcast asset_manifest must contain exactly the five canonical scalar layers")
+
+    for layer_id, assets in manifest.get("layers", {}).items():
+        scalar_name = f"{layer_id}_grid.json"
+        geojson_name = f"{layer_id}.geojson"
+        expected_scalar_path = f"nowcast/{layer_id}_grid_{publication_id}.json"
+        expected_geojson_path = f"nowcast/{layer_id}_{publication_id}.geojson"
+        if assets.get("scalar_grid") != expected_scalar_path:
+            raise RuntimeError(f"Manifest scalar path has the wrong publication ID: {layer_id}")
+        if assets.get("geojson") != expected_geojson_path:
+            raise RuntimeError(f"Manifest GeoJSON path has the wrong publication ID: {layer_id}")
+        if scalar_name not in grid_assets:
+            raise RuntimeError(f"Manifest scalar grid is absent from Producer bundle: {scalar_name}")
+        if geojson_name not in geojson_assets:
+            raise RuntimeError(f"Manifest GeoJSON is absent from Producer bundle: {geojson_name}")
+        for filename in (scalar_name, geojson_name):
+            local_path = os.path.join(NOWCAST_OUT_DIR, filename)
+            if not os.path.isfile(local_path) or os.path.getsize(local_path) <= 0:
+                raise RuntimeError(f"Manifest asset file is missing or empty: {local_path}")
+
+    directions = manifest.get("cloud_motion_directions", {})
+    expected_directions = {
+        "meteorological_from_grid": (
+            "cloud_motion_dir_grid.json",
+            f"nowcast/cloud_motion_dir_grid_{publication_id}.json",
+        ),
+        "bearing_to_grid": (
+            "cloud_motion_to_dir_grid.json",
+            f"nowcast/cloud_motion_to_dir_grid_{publication_id}.json",
+        ),
+    }
+    for field, (filename, expected_path) in expected_directions.items():
+        if directions.get(field) != expected_path:
+            raise RuntimeError(f"Manifest direction path has the wrong publication ID: {field}")
+        if filename not in grid_assets:
+            raise RuntimeError(f"Manifest direction grid is absent from Producer bundle: {filename}")
+        local_path = os.path.join(NOWCAST_OUT_DIR, filename)
+        if not os.path.isfile(local_path) or os.path.getsize(local_path) <= 0:
+            raise RuntimeError(f"Manifest direction file is missing or empty: {local_path}")
+
+    for frame in manifest.get("convective_risk_frames", []):
+        lead = frame["lead_minutes"]
+        expected_path = f"nowcast/nowcast_frame_{lead}_{publication_id}.json"
+        if frame.get("path") != expected_path:
+            raise RuntimeError(f"Manifest frame path has the wrong publication ID: lead={lead}")
+
+
+
+def upload_to_cloudflare_kv(metadata_dict, frames_payload, publication_id):
     cf_account = os.getenv("CLOUDFLARE_ACCOUNT_ID")
     cf_token = os.getenv("CLOUDFLARE_WORKER_API_TOKEN")
     cf_ns = os.getenv("NOWCAST_KV_NAMESPACE_ID")
@@ -1313,22 +1469,71 @@ def upload_to_cloudflare_kv(metadata_dict, frames_payload):
     # 3. เตรียม Metadata และ GeoJSON
     geojson_bundle["nowcast_metadata.json"] = metadata_dict
 
-    kv_items = {}
+    if (
+        not isinstance(publication_id, str)
+        or len(publication_id) != 32
+        or any(char not in "0123456789abcdef" for char in publication_id)
+    ):
+        raise RuntimeError("Nowcast publication_id must be 32 lowercase hexadecimal characters")
 
-    for filename, data in geojson_bundle.items():
-        kv_items[f"nowcast/{filename}"] = json.dumps(
+    manifest = metadata_dict.get("asset_manifest")
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != "1.0.0":
+        raise RuntimeError("Nowcast upload requires a valid N.2 asset_manifest")
+
+    manifest_paths_by_filename = {}
+    for layer_id, assets in manifest.get("layers", {}).items():
+        manifest_paths_by_filename[f"{layer_id}_grid.json"] = assets["scalar_grid"]
+        manifest_paths_by_filename[f"{layer_id}.geojson"] = assets["geojson"]
+
+    directions = manifest.get("cloud_motion_directions", {})
+    manifest_paths_by_filename["cloud_motion_dir_grid.json"] = directions["meteorological_from_grid"]
+    manifest_paths_by_filename["cloud_motion_to_dir_grid.json"] = directions["bearing_to_grid"]
+
+    frame_paths_by_lead = {
+        str(item["lead_minutes"]): item["path"]
+        for item in manifest.get("convective_risk_frames", [])
+    }
+
+    def versioned_internal_path(filename):
+        if not isinstance(filename, str) or not filename or os.path.basename(filename) != filename:
+            raise RuntimeError(f"Invalid flat Nowcast asset filename: {filename!r}")
+        stem, extension = os.path.splitext(filename)
+        if not stem or extension not in (".json", ".geojson"):
+            raise RuntimeError(f"Unsupported Nowcast asset filename: {filename!r}")
+        return f"nowcast/{stem}_{publication_id}{extension}"
+
+    def add_asset_item(filename, data):
+        remote_path = manifest_paths_by_filename.get(filename)
+        if remote_path is None:
+            remote_path = versioned_internal_path(filename)
+        if (
+            not isinstance(remote_path, str)
+            or not remote_path.startswith("nowcast/")
+            or "/" in remote_path[len("nowcast/"):]
+        ):
+            raise RuntimeError(f"Manifest asset path must be a flat Worker-relative path: {remote_path!r}")
+        remote_filename = remote_path[len("nowcast/"):]
+        remote_stem, remote_extension = os.path.splitext(remote_filename)
+        if remote_extension not in (".json", ".geojson") or not remote_stem.endswith(f"_{publication_id}"):
+            raise RuntimeError(f"Manifest asset path is not versioned for this publication: {remote_path!r}")
+        if remote_path in kv_items:
+            raise RuntimeError(f"Duplicate Nowcast KV asset path: {remote_path}")
+        kv_items[remote_path] = json.dumps(
             data, separators=(",", ":"), ensure_ascii=False
         )
 
-    # อัปโหลด Grid files แยก Key ด้วย
+    kv_items = {}
+
+    for filename, data in geojson_bundle.items():
+        add_asset_item(filename, data)
+
+    # อัปโหลด Grid files แยก Key ด้วย โดยทุก key ใช้ publication ID เฉพาะรอบ
     for filename, data in grid_bundle.items():
         # ไม่อัปโหลด bundle เฟรมแบบเก่าทั้งก้อน
         if filename == "nowcast_frames.json":
             continue
 
-        kv_items[f"nowcast/{filename}"] = json.dumps(
-            data, separators=(",", ":"), ensure_ascii=False
-        )
+        add_asset_item(filename, data)
 
     # 4. แยกแต่ละเฟรมเป็น KV Key
     compact_frames = frames_payload.get("frames", {})
@@ -1339,17 +1544,27 @@ def upload_to_cloudflare_kv(metadata_dict, frames_payload):
             "ไม่พบ frames ใน frames_payload จึงยกเลิกการอัปโหลด"
         )
 
+    normalized_frame_leads = {str(int(key)) for key in compact_frames}
+    if normalized_frame_leads != set(frame_paths_by_lead):
+        raise RuntimeError(
+            "Nowcast frame keys do not match asset_manifest references: "
+            f"payload={sorted(normalized_frame_leads)}, manifest={sorted(frame_paths_by_lead)}"
+        )
+
     for lead_min, frame_data in compact_frames.items():
-        filename = f"nowcast_frame_{lead_min}.json"
-        kv_items[f"nowcast/{filename}"] = json.dumps(
+        lead_key = str(int(lead_min))
+        remote_path = frame_paths_by_lead[lead_key]
+        expected_frame_path = f"nowcast/nowcast_frame_{lead_key}_{publication_id}.json"
+        if remote_path != expected_frame_path:
+            raise RuntimeError(f"Invalid versioned frame path in asset_manifest: {remote_path!r}")
+        if remote_path in kv_items:
+            raise RuntimeError(f"Duplicate Nowcast KV frame path: {remote_path}")
+        kv_items[remote_path] = json.dumps(
             frame_data, separators=(",", ":"), ensure_ascii=False
         )
 
-    # 5. เก็บ Metadata สำหรับ /nowcast/latest
-    metadata_str = json.dumps(
-        metadata_dict, separators=(",", ":"), ensure_ascii=False
-    )
-    kv_items["nowcast/latest.json"] = metadata_str
+    # 5. Metadata for /nowcast/latest is serialized only after all versioned
+    # assets have passed Bulk Upload validation and immediately before pointer publish.
 
     print("📋 KV keys to upload:")
     for key in sorted(kv_items):
@@ -1403,13 +1618,81 @@ def upload_to_cloudflare_kv(metadata_dict, frames_payload):
 
     if resp.ok and result.get("success"):
         errors = result.get("errors", [])
-
         if errors:
             raise RuntimeError(
                 f"Cloudflare Bulk API รายงานข้อผิดพลาด: {errors}"
             )
 
-        print("✅ อัปโหลด Nowcast แยก Key เข้า KV สำเร็จ!")
+        bulk_result = result.get("result")
+        if not isinstance(bulk_result, dict):
+            raise RuntimeError(
+                "Cloudflare Bulk API ไม่มี result object สำหรับตรวจผลราย key"
+            )
+
+        successful_key_count = bulk_result.get("successful_key_count")
+        unsuccessful_keys = bulk_result.get("unsuccessful_keys", [])
+        if type(successful_key_count) is not int:
+            raise RuntimeError(
+                "Cloudflare Bulk API ไม่มี successful_key_count ที่ถูกต้อง"
+            )
+        if not isinstance(unsuccessful_keys, list) or any(
+            not isinstance(key, str) for key in unsuccessful_keys
+        ):
+            raise RuntimeError(
+                "Cloudflare Bulk API ส่ง unsuccessful_keys ในรูปแบบที่ไม่ถูกต้อง"
+            )
+        if successful_key_count != len(payload) or unsuccessful_keys:
+            raise RuntimeError(
+                "Cloudflare Bulk Upload ไม่ครบทุก key: "
+                f"expected={len(payload)}, successful={successful_key_count}, "
+                f"unsuccessful_keys={unsuccessful_keys}"
+            )
+
+        # Publish the discovery pointer only after every referenced asset is confirmed.
+        latest_key = "nowcast/latest.json"
+        latest_url = (
+            f"{url.rsplit('/bulk', 1)[0]}/values/"
+            f"{quote(latest_key, safe='')}"
+        )
+        latest_headers = dict(headers)
+        latest_headers["Content-Type"] = "application/octet-stream"
+        # This timestamp records the start of publishing the discovery pointer,
+        # not merely when the Producer finished generating the data.
+        metadata_dict["published_at_utc"] = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        metadata_str = json.dumps(
+            metadata_dict, separators=(",", ":"), ensure_ascii=False
+        )
+        latest_resp = requests.put(
+            latest_url,
+            headers=latest_headers,
+            data=metadata_str.encode("utf-8"),
+            timeout=60,
+        )
+        try:
+            latest_result = latest_resp.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "Cloudflare ตอบกลับ latest pointer ที่ไม่ใช่ JSON: "
+                f"{latest_resp.status_code} {latest_resp.text[:1000]}"
+            ) from exc
+
+        if (
+            not latest_resp.ok
+            or not latest_result.get("success")
+            or latest_result.get("errors")
+        ):
+            raise RuntimeError(
+                "เขียน nowcast/latest.json หลัง Bulk Upload ไม่สำเร็จ: "
+                f"{latest_resp.status_code} {latest_resp.text[:2000]}"
+            )
+
+        print(
+            "✅ อัปโหลด Nowcast assets สำเร็จ "
+            f"({successful_key_count}/{len(payload)} keys)"
+        )
+        print("✅ เผยแพร่ nowcast/latest.json เป็นขั้นตอนสุดท้ายแล้ว")
         return True
 
     raise RuntimeError(
@@ -1724,6 +2007,18 @@ def main():
         "frames": compact_frames,
     }
 
+    publication_id = uuid.uuid4().hex
+    asset_manifest = build_nowcast_asset_manifest(
+        obs_id, lead_minutes_list, publication_id
+    )
+    validate_nowcast_asset_manifest(
+        asset_manifest,
+        geojson_bundle,
+        grid_bundle,
+        nowcast_frames_payload,
+        publication_id,
+    )
+
     with open(f"{NOWCAST_OUT_DIR}/nowcast_frames.json", "w") as f:
         json.dump(nowcast_frames_payload, f, separators=(",", ":"))
 
@@ -1770,9 +2065,9 @@ def main():
             "cloud_cover",
             "cloud_motion",
             "cloud_top_cooling",
-            "cloud_growth",
             "convective_risk",
         ],
+        "asset_manifest": asset_manifest,
     }
 
     with open(f"{NOWCAST_OUT_DIR}/nowcast_metadata.json", "w") as f:
@@ -1782,7 +2077,7 @@ def main():
         with open(SHADOW_ALERTS_FILE, "r", encoding="utf-8") as sf:
             grid_bundle["shadow_alerts_latest.json"] = json.load(sf)
 
-    uploaded_to_kv = upload_to_cloudflare_kv(nowcast_metadata, nowcast_frames_payload)
+    uploaded_to_kv = upload_to_cloudflare_kv(nowcast_metadata, nowcast_frames_payload, publication_id)
 
     if IS_PRODUCTION_CI and not uploaded_to_kv:
         raise RuntimeError("Production CI ไม่ได้เผยแพร่ข้อมูลขึ้น Cloudflare KV")
